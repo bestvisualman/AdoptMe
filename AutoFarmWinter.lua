@@ -1,30 +1,37 @@
--- Load Sugar UI Library by Yomka
-local SugarLibrary = loadstring(game:HttpGetAsync('https://raw.githubusercontent.com/Yomkav2/Sugar-UI/refs/heads/main/Source'))();
+-- Load Paw UI Library by Ali-lov3
+local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/Ali-lov3/PawUiLib/refs/heads/main/source.lua"))()
 
--- ==== AUTOFARM SETTINGS ====
+-- ==== SETTINGS ====
 local AF_Interior  = "MainMap!Winter26"
 local AF_PileName  = "winter_2026_ice_skating_pile"
 local AF_PilePos   = Vector3.new(-287.45, 27.43, -1624.72)
 
 local function AF_GetRemotes()
     local net = game:GetService("ReplicatedStorage"):WaitForChild("adoptme_new_net")
-    local event = net:WaitForChild(
-        "adoptme_legacy_shared.ContentPacks.Winter2026.Game.IceSkating.IceSkatingNet:7"
-    )
+    local event = net:WaitForChild("adoptme_legacy_shared.ContentPacks.Winter2026.Game.IceSkating.IceSkatingNet:7")
     local claim = net:WaitForChild("CurrencyPiles/Claim")
     return event, claim
 end
 
 local function AF_GetMarkerDir()
-    local inter = workspace:WaitForChild("InteriorsStreamed", 10)
-    if not inter then return nil end
-    local winter = inter:WaitForChild("MainMap!Winter26", 10)
-    if not winter then return nil end
-    local inner = winter:WaitForChild("MainMap!Winter26", 10)
-    if not inner then return nil end
-    local skating = inner:WaitForChild("Winter2026IceSkating", 10)
-    if not skating then return nil end
-    return skating:WaitForChild("GingerbreadMarkers", 10)
+    local inter = workspace:FindFirstChild("InteriorsStreamed")
+    if inter then
+        local winter = inter:FindFirstChild("MainMap!Winter26")
+        if winter then
+            local inner = winter:FindFirstChild("MainMap!Winter26")
+            if inner then
+                local skating = inner:FindFirstChild("Winter2026IceSkating")
+                if skating then
+                    local gm = skating:FindFirstChild("GingerbreadMarkers")
+                    if gm then return gm end
+                end
+            end
+        end
+    end
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name == "GingerbreadMarkers" then return obj end
+    end
+    return nil
 end
 
 local function AF_GetHRP()
@@ -34,6 +41,28 @@ end
 
 local function AF_IsGuid(s)
     return type(s) == "string" and s:match("^{%x+%-%x+%-%x+%-%x+%-%x+}$") ~= nil
+end
+
+local function AF_GetRigs()
+    local rigs = {}
+    for _, obj in ipairs(workspace:GetChildren()) do
+        if obj.Name == "GingerbreadRig" then
+            table.insert(rigs, obj)
+        end
+    end
+    return rigs
+end
+
+local function AF_GetMarkers()
+    local dir = AF_GetMarkerDir()
+    if not dir then return {} end
+    local list = {}
+    for _, m in ipairs(dir:GetChildren()) do
+        if AF_IsGuid(m.Name) then
+            table.insert(list, m)
+        end
+    end
+    return list
 end
 
 local AF = {
@@ -46,6 +75,9 @@ local AF = {
     FireWait = 0.15,
     ClaimWait = 0.50,
     RoundWait = 3.0,
+    ClearTimeout = 4.0,
+    SpawnTimeout = 60.0,
+    MaxCollectAttempts = 4,
     DoClaim = true,
     DoTP = true,
 }
@@ -54,16 +86,105 @@ function AF.IsAlive(gen)
     return AF.Running and AF.ThreadGen == gen
 end
 
-function AF.Start()
-    if AF.Running then
-        print("[AF] Already running")
-        return
+function AF.WaitSpawn(gen, timeout)
+    local elapsed = 0
+    while elapsed < timeout and AF.IsAlive(gen) do
+        if #AF_GetRigs() > 0 then return true end
+        task.wait(0.5)
+        elapsed = elapsed + 0.5
     end
+    return #AF_GetRigs() > 0
+end
+
+function AF.WaitReduced(gen, initialCount, timeout)
+    local elapsed = 0
+    while elapsed < timeout and AF.IsAlive(gen) do
+        local cur = #AF_GetRigs()
+        if cur < initialCount then return cur end
+        task.wait(0.25)
+        elapsed = elapsed + 0.25
+    end
+    return #AF_GetRigs()
+end
+
+function AF.CollectAll(gen)
+    local event, claim = AF_GetRemotes()
+    local collected = 0
+
+    for attempt = 1, AF.MaxCollectAttempts do
+        if not AF.IsAlive(gen) then break end
+
+        local rigs = AF_GetRigs()
+        local startCount = #rigs
+        if startCount == 0 then break end
+
+        print(("[AF] Collect attempt #%d — rigs: %d"):format(attempt, startCount))
+        local markers = AF_GetMarkers()
+
+        for i, rig in ipairs(rigs) do
+            if not AF.IsAlive(gen) then return collected, #AF_GetRigs() end
+            local hrp = AF_GetHRP()
+            if not hrp then return collected, #AF_GetRigs() end
+
+            if AF.DoTP then
+                local ok, pos = pcall(function() return rig:GetPivot().Position end)
+                if ok and pos then
+                    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+                    task.wait(AF.TPWait)
+                end
+            end
+
+            if not AF.IsAlive(gen) then return collected, #AF_GetRigs() end
+
+            local targetMarker = nil
+            local shortestDist = math.huge
+            local rigPos = rig:GetPivot().Position
+
+            for _, m in ipairs(markers) do
+                if m.Parent then
+                    local dist = (m.Position - rigPos).Magnitude
+                    if dist < shortestDist then
+                        shortestDist = dist
+                        targetMarker = m
+                    end
+                end
+            end
+
+            if targetMarker then
+                event:FireServer({ interior_name = AF_Interior, gingerbread_id = targetMarker.Name })
+                AF.Fired = AF.Fired + 1
+                collected = collected + 1
+            end
+            task.wait(AF.FireWait)
+
+            if not AF.IsAlive(gen) then return collected, #AF_GetRigs() end
+            if AF.DoClaim then
+                task.spawn(function() pcall(function() claim:InvokeServer(AF_PileName) end) end)
+                AF.Claims = AF.Claims + 1
+                task.wait(AF.ClaimWait)
+            end
+        end
+
+        local after = AF.WaitReduced(gen, startCount, AF.ClearTimeout)
+        print(("[AF] After attempt #%d: %d -> %d"):format(attempt, startCount, after))
+
+        if after == 0 then break end
+        if after >= startCount then
+            print("[AF] Rigs not being removed by server, breaking retry loop")
+            break
+        end
+    end
+
+    return collected, #AF_GetRigs()
+end
+
+function AF.Start()
+    if AF.Running then return end
     AF.Running = true
     AF.ThreadGen = AF.ThreadGen + 1
     local gen = AF.ThreadGen
 
-    local event, claim = AF_GetRemotes()
+    local _, claim = AF_GetRemotes()
     local markerDir = AF_GetMarkerDir()
     if not markerDir then
         warn("[AF] GingerbreadMarkers not found")
@@ -75,45 +196,45 @@ function AF.Start()
 
     task.spawn(function()
         while AF.IsAlive(gen) do
-            local markers = {}
-            for _, m in ipairs(markerDir:GetChildren()) do
-                if AF_IsGuid(m.Name) then table.insert(markers, m) end
+            AF.Round = AF.Round + 1
+            print(("[AF] === Round #%d ==="):format(AF.Round))
+
+            local before = #AF_GetRigs()
+            if before == 0 then
+                print("[AF] No gingerbread rigs found. Waiting for spawn...")
+                AF.WaitSpawn(gen, AF.SpawnTimeout)
+                before = #AF_GetRigs()
             end
 
-            if #markers == 0 then
-                task.wait(0.5)
+            if before == 0 then
+                print("[AF] Still no rigs, waiting...")
             else
-                AF.Round = AF.Round + 1
-                print(("[AF] Round #%d — markers: %d"):format(AF.Round, #markers))
+                local collected, remaining = AF.CollectAll(gen)
+                print(("[AF] Round #%d: collected=%d, remaining=%d"):format(AF.Round, collected, remaining))
 
-                for i, m in ipairs(markers) do
-                    if not AF.IsAlive(gen) then return end
-                    local hrp = AF_GetHRP()
-                    if not hrp then return end
+                if not AF.IsAlive(gen) then return end
 
+                if collected > 0 then
                     if AF.DoTP then
-                        hrp.CFrame = m.CFrame + Vector3.new(0, 3, 0)
-                        task.wait(AF.TPWait)
+                        local hrp = AF_GetHRP()
+                        if hrp then hrp.CFrame = CFrame.new(AF_PilePos) end
+                        task.wait(0.3)
                     end
-
-                    if not AF.IsAlive(gen) then return end
-                    event:FireServer({ interior_name = AF_Interior, gingerbread_id = m.Name })
-                    AF.Fired = AF.Fired + 1
-                    task.wait(AF.FireWait)
-
-                    if not AF.IsAlive(gen) then return end
-                    if AF.DoClaim then
-                        task.spawn(function()
-                            pcall(function() claim:InvokeServer(AF_PileName) end)
-                        end)
-                        AF.Claims = AF.Claims + 1
-                        task.wait(AF.ClaimWait)
-                    end
+                    pcall(function() claim:InvokeServer(AF_PileName) end)
+                    print("[AF] Final TP + Claim done. Waiting for respawn...")
+                else
+                    print("[AF] Nothing collected, skipping final claim.")
                 end
 
-                if AF.IsAlive(gen) and AF.DoTP then
-                    local hrp = AF_GetHRP()
-                    if hrp then hrp.CFrame = CFrame.new(AF_PilePos) end
+                local cur = #AF_GetRigs()
+                local deadline = os.clock() + AF.SpawnTimeout
+                while AF.IsAlive(gen) and os.clock() < deadline do
+                    local now = #AF_GetRigs()
+                    if now == 0 then
+                        print("[AF] All rigs gone. Waiting for new spawn...")
+                        break
+                    end
+                    task.wait(0.5)
                 end
             end
 
@@ -133,168 +254,163 @@ function AF.Stop()
     print("[AF] Stopped")
 end
 
--- ==== UI CREATION ====
-local Windows = SugarLibrary.new({
+-- ==== UI CREATION (PAW) ====
+local Window = Library:Window({
     Title = "Adopt Me Farm",
-    Description = "Winter26 Autofarm",
-    Keybind = Enum.KeyCode.RightShift,
-    Logo = 'http://www.roblox.com/asset/?id=75225673325066',
-    ConfigFolder = "AdoptMeFarmConfigs"
+    Logo = "paw-print",
+    ConfigFolder = "AdoptMeFarmPaw",
 })
 
-local TabFrame = Windows:NewTab({
-    Title = "Ice Skating",
-    Description = "Winter26",
-    Icon = "house"
-})
+local Tab = Window:Tab({ Name = "Farm", Icon = "house" })
+local MainSub = Tab:SubTab({ Name = "Ice Skating", Icon = "snowflake" })
+local SpeedSub = Tab:SubTab({ Name = "Settings", Icon = "sliders-horizontal" })
 
-local Section = TabFrame:NewSection({
-    Title = "Main",
-    Icon = "list",
-    Position = "Left"
-})
+local MainSection = MainSub:Section({ Name = "Controls", Icon = "toggle-left", Side = "Left" })
 
-local SpeedSection = TabFrame:NewSection({
-    Title = "Delays",
-    Icon = "zap",
-    Position = "Right"
-})
-
-local UtilSection = TabFrame:NewSection({
-    Title = "Utilities",
-    Icon = "settings",
-    Position = "Right"
-})
-
--- Main Toggle
-local autoToggle = Section:NewToggle({
-    Title = "Auto Farm",
-    Name = "AutoFarmToggle",
+local autoToggle = MainSection:Toggle({
+    Name = "Auto Farm",
     Default = false,
     Callback = function(state)
-        if state then
-            AF.Start()
-        else
-            AF.Stop()
-        end
+        if state then AF.Start() else AF.Stop() end
     end,
 })
 
-Section:NewToggle({
-    Title = "Claim after each",
-    Name = "DoClaim",
+MainSection:Toggle({
+    Name = "Claim after each",
     Default = true,
-    Callback = function(state)
-        AF.DoClaim = state
-    end,
+    Callback = function(state) AF.DoClaim = state end,
 })
 
-Section:NewToggle({
-    Title = "Teleport",
-    Name = "DoTP",
+MainSection:Toggle({
+    Name = "Teleport to markers",
     Default = true,
-    Callback = function(state)
-        AF.DoTP = state
-    end,
+    Callback = function(state) AF.DoTP = state end,
 })
 
-Section:NewButton({
-    Title = "Collect Once",
+MainSection:Separator()
+
+MainSection:Button({
+    Name = "Collect Once",
     Callback = function()
+        if AF.Running then return end
         task.spawn(function()
-            local event, claim = AF_GetRemotes()
-            local dir = AF_GetMarkerDir()
-            if not dir then return end
-            local markers = {}
-            for _, m in ipairs(dir:GetChildren()) do
-                if AF_IsGuid(m.Name) then table.insert(markers, m) end
-            end
-            for _, m in ipairs(markers) do
-                local hrp = AF_GetHRP()
-                if not hrp then break end
-                hrp.CFrame = m.CFrame + Vector3.new(0, 3, 0)
-                task.wait(0.2)
-                event:FireServer({ interior_name = AF_Interior, gingerbread_id = m.Name })
-                task.wait(0.15)
-                task.spawn(function() pcall(function() claim:InvokeServer(AF_PileName) end) end)
-                task.wait(0.3)
-            end
+            AF.Running = true
+            AF.ThreadGen = AF.ThreadGen + 1
+            local gen = AF.ThreadGen
+            AF.CollectAll(gen)
+            local _, claim = AF_GetRemotes()
             local hrp = AF_GetHRP()
             if hrp then hrp.CFrame = CFrame.new(AF_PilePos) end
-            task.wait(0.5)
+            task.wait(0.3)
             pcall(function() claim:InvokeServer(AF_PileName) end)
+            AF.Running = false
+            print("[AF] Single round done")
         end)
     end,
 })
 
-Section:NewButton({
-    Title = "Marker Info",
-    Callback = function()
-        local dir = AF_GetMarkerDir()
-        if not dir then return end
-        local n = 0
-        for _, m in ipairs(dir:GetChildren()) do
-            if AF_IsGuid(m.Name) then n = n + 1 end
-        end
-        print(("[AF] Markers: %d"):format(n))
-    end,
-})
-
--- Delays
-SpeedSection:NewSlider({
-    Title = "TP Delay",
-    Name = "TPWait",
-    Min = 5, Max = 100, Default = 20,
-    Callback = function(v) AF.TPWait = v / 100 end,
-})
-
-SpeedSection:NewSlider({
-    Title = "Fire Delay",
-    Name = "FireWait",
-    Min = 5, Max = 100, Default = 15,
-    Callback = function(v) AF.FireWait = v / 100 end,
-})
-
-SpeedSection:NewSlider({
-    Title = "Claim Delay",
-    Name = "ClaimWait",
-    Min = 10, Max = 200, Default = 50,
-    Callback = function(v) AF.ClaimWait = v / 100 end,
-})
-
-SpeedSection:NewSlider({
-    Title = "Round Delay",
-    Name = "RoundWait",
-    Min = 1, Max = 60, Default = 3,
-    Callback = function(v) AF.RoundWait = v end,
-})
-
--- Utilities
-UtilSection:NewButton({
-    Title = "TP to Pile",
-    Callback = function()
-        local hrp = AF_GetHRP()
-        if hrp then hrp.CFrame = CFrame.new(AF_PilePos) end
-    end,
-})
-
-UtilSection:NewButton({
-    Title = "Claim Now",
+MainSection:Button({
+    Name = "Claim Now",
     Callback = function()
         local _, claim = AF_GetRemotes()
+        local hrp = AF_GetHRP()
+        if hrp then hrp.CFrame = CFrame.new(AF_PilePos) end
+        task.wait(0.2)
         pcall(function() claim:InvokeServer(AF_PileName) end)
     end,
 })
 
--- Emergency Stop by RightControl
-game:GetService("UserInputService").InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.KeyCode == Enum.KeyCode.RightControl and AF.Running then
-        AF.Stop()
-        pcall(function() 
-            if autoToggle and autoToggle.Set then 
-                autoToggle.Set(false) 
-            end 
-        end)
+local SpeedSection = SpeedSub:Section({ Name = "Delays", Icon = "zap", Side = "Right" })
+
+SpeedSection:Slider({
+    Name = "TP Delay",
+    Min = 5, Max = 100, Default = 20, Suffix = "ms",
+    Callback = function(v) AF.TPWait = v / 100 end,
+})
+
+SpeedSection:Slider({
+    Name = "Fire Delay",
+    Min = 5, Max = 100, Default = 15, Suffix = "ms",
+    Callback = function(v) AF.FireWait = v / 100 end,
+})
+
+SpeedSection:Slider({
+    Name = "Claim Delay",
+    Min = 10, Max = 200, Default = 50, Suffix = "ms",
+    Callback = function(v) AF.ClaimWait = v / 100 end,
+})
+
+Window:CreateConfigSystem()
+Window:CreateKeybindList()
+Window:CreateSettingSystem()
+
+-- ==== КНОПКА ОТКРЫТИЯ/ЗАКРЫТИЯ МЕНЮ ====
+local UIS = game:GetService("UserInputService")
+local Players = game:GetService("Players")
+
+-- Ждём, пока библиотека прогрузит UI
+task.wait(1)
+
+local toggleGui = Instance.new("ScreenGui")
+toggleGui.Name = "AF_MenuToggle"
+toggleGui.ResetOnSpawn = false
+toggleGui.DisplayOrder = 99999
+toggleGui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+
+local btn = Instance.new("TextButton")
+btn.Name = "ToggleButton"
+btn.Size = UDim2.new(0, 56, 0, 56)
+btn.Position = UDim2.new(0, 16, 0, 16)
+btn.BackgroundColor3 = Color3.fromRGB(60, 50, 64)
+btn.BackgroundTransparency = 0.1
+btn.BorderSizePixel = 0
+btn.Text = "🐾"
+btn.TextSize = 28
+btn.TextColor3 = Color3.fromRGB(255, 205, 245)
+btn.Font = Enum.Font.GothamBold
+btn.Parent = toggleGui
+btn.Active = true
+btn.Draggable = true
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(1, 0)
+corner.Parent = btn
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(120, 98, 118)
+stroke.Thickness = 2
+stroke.Parent = btn
+
+if UIS.TouchEnabled then
+    btn.Size = UDim2.new(0, 64, 0, 64)
+    btn.TextSize = 32
+end
+
+-- Функция поиска реального окна Paw
+local function GetPawWindow()
+    -- Ищем Paw в CoreGui, gethui и PlayerGui
+    local parents = {game:GetService("CoreGui"), Players.LocalPlayer:WaitForChild("PlayerGui")}
+    local ok, hui = pcall(function() return gethui() end)
+    if ok and hui then table.insert(parents, hui) end
+
+    for _, parent in ipairs(parents) do
+        local paw = parent:FindFirstChild("Paw")
+        if paw then
+            -- В Paw библиотеке Root Window всегда назван "Paw" (или "Window")
+            local win = paw:FindFirstChild("Paw") or paw:FindFirstChild("Window")
+            if win then return win end
+        end
+    end
+    return nil
+end
+
+btn.MouseButton1Click:Connect(function()
+    local win = GetPawWindow()
+    if win then
+        win.Visible = not win.Visible
+    else
+        print("[AF] Could not find Paw Window! Check CoreGui.")
     end
 end)
+
+print("[AF] Toggle button created successfully")
